@@ -1,3 +1,5 @@
+<img align="right" src="assets/humanfish.png" width="112" height="112" alt="HumanFish chess knight with a fin and a forked tail">
+
 # HumanFish
 
 **How well can a chess engine predict the next move a human will play?** HumanFish learns to rank Stockfish's candidate moves from rated Lichess games. The native engine runs locally and accepts a position history and a target rating through the Universal Chess Interface (UCI).

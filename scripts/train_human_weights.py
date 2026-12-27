@@ -166,7 +166,7 @@ def band_of(elo: int) -> str | None:
 
 
 def main() -> None:
-    pgn_path = Path("/home/phuree/Documents/Projects/RAD_HumanFish/data/lichess_sample.pgn")
+    pgn_path = Path("data/lichess_sample.pgn")
     rng = random.Random(1337)
     samples: dict[str, list[tuple[list[list[float]], int]]] = {
         "1400-1600": [],
@@ -252,7 +252,7 @@ def main() -> None:
         else:
             out[name] = w
 
-    Path("/home/phuree/Documents/Projects/RAD_HumanFish/data/learned_weights.json").write_text(
+    Path("data/learned_weights.json").write_text(
         json.dumps(out, indent=2), encoding="utf-8"
     )
 

@@ -1,0 +1,14 @@
+cff-version: 1.2.0
+message: "Please cite the software and include the Git commit used in your experiment."
+title: "HumanFish: Predicting human chess moves with Stockfish"
+type: software
+authors:
+  - name: "MaoMaoCats"
+    website: "https://github.com/MaoMaoCats"
+repository-code: "https://github.com/MaoMaoCats/HumanFish"
+keywords:
+  - chess
+  - human move prediction
+  - conditional logit
+  - Stockfish
+  - Lichess

@@ -46,11 +46,11 @@ The trainer writes the coefficients to `data/ranker.txt` in the order used by `m
 
 ## Benchmark
 
-The original executable is preserved locally as `bin/baseline`. To recreate it from the v2 revision in a fresh checkout, use a separate source directory.
+Build `bin/baseline` from the v2 revision using a full Git checkout and a separate source directory.
 
 ```bash
 tmp=$(mktemp -d)
-git -C stockfish archive HEAD src | tar -x -C "$tmp"
+git -C stockfish archive HEAD src scripts | tar -x -C "$tmp"
 git show 5de5e16:patches/humanfish.patch | git -C "$tmp" apply
 cp stockfish/src/*.nnue "$tmp/src/"
 make -C "$tmp/src" -j"$(nproc)" build ARCH=x86-64-avx2
@@ -70,3 +70,26 @@ python scripts/check_ranks.py
 Each worker uses one engine thread, an independent new game and full move history for every prediction. Search stops at depth 8. The Stockfish baseline uses HumanMode off and single PV, so it generally uses less compute. Both HumanFish versions search ten root candidates with temperature zero, fear 45 and natural 55. Fixed uses v3 with HumanElo 1800 across all bands. The two-sided approximate paired intervals use per-game differences and assume independent games. They do not correct for multiple comparisons or repeated players.
 
 The rank check reconstructs v2 and v3 scores from native feature traces and requires every top choice to agree with the independently run executable. The common search order is the raw depth-8 MultiPV order. This differs from the single-PV Stockfish baseline. Moves absent from the pool receive reciprocal rank zero. The legacy pgn_bench.py appends reference moves to a single prediction and its January sample now overlaps training. Use the scripts above for v3.
+
+## Historical v3 results on February 2013 games
+
+One decision per game from 1,800 rated February 2013 Lichess games, with 600 per target ±100 rating points. All engines received the same move histories at depth 8. The v2 baseline is the prior native build with its documented defaults and temperature zero.
+
+| Target | Stockfish single PV | HumanFish v2 | HumanFish v3 | Change vs v2 |
+|---|---:|---:|---:|---:|
+| 1500 | 30.83% | 30.67% | 33.67% | +3.00 pp |
+| 1800 | 38.83% | 39.50% | 44.17% | +4.67 pp |
+| 2150 | 44.33% | 40.67% | 44.17% | +3.50 pp |
+| **Overall** | **38.00%** | **36.94%** | **40.67%** | **+3.72 pp** |
+
+On a separate 600-game development split, v2 matched 241 moves. Adding a logarithmic score-gap penalty and a search-rank bonus raised this to 245. Replacing that blend with the fitted model raised it to 261. Both final test splits improved over v2, by 43 moves with seed 99991 and 24 with seed 27183. The overall paired 95% interval for the gain over v2 is +2.01 to +5.43 percentage points.
+
+| Ranking on the same ten-candidate search | Top-1 | Top-3 | MRR |
+|---|---:|---:|---:|
+| Stockfish MultiPV order | 36.67% | 62.28% | 0.5256 |
+| HumanFish v2 | 36.94% | 64.61% | 0.5339 |
+| HumanFish v3 | 40.67% | 69.17% | 0.5663 |
+
+Quiet moves accounted for 55 of the 67 additional matches over v2. Recaptures dropped from 196 to 194 correct out of 240. The human move was absent from the candidate pool in 220 games. Setting the correct target instead of fixing all predictions at 1800 added nine hits (+0.50 pp, paired 95% interval −0.18 to +1.18). The independent contribution of rating conditioning remains uncertain. These results measure move prediction on historical games, not playing strength.
+
+See [reproduction instructions](README.md) and [paired results by seed, target and move category](heldout.json).

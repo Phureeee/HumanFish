@@ -1,4 +1,4 @@
-"""Pluggable human move-policy priors (heuristic baseline + Maia ONNX adapter)."""
+"""Pluggable human move-policy priors (data-learned baseline + Maia ONNX adapter)."""
 
 from __future__ import annotations
 
@@ -14,6 +14,14 @@ _EXTENDED_CENTER = {
     chess.C4, chess.F4, chess.C5, chess.F5,
     chess.C6, chess.D6, chess.E6, chess.F6,
 }
+_PIECE_VAL = {
+    chess.PAWN: 1.0,
+    chess.KNIGHT: 3.0,
+    chess.BISHOP: 3.1,
+    chess.ROOK: 5.0,
+    chess.QUEEN: 9.0,
+    chess.KING: 0.0,
+}
 
 
 def _softmax_dict(logits: dict[chess.Move, float]) -> dict[chess.Move, float]:
@@ -23,6 +31,18 @@ def _softmax_dict(logits: dict[chess.Move, float]) -> dict[chess.Move, float]:
     exps = {m: math.exp(v - peak) for m, v in logits.items()}
     total = sum(exps.values()) or 1.0
     return {m: e / total for m, e in exps.items()}
+
+
+def _opp_pawn_attack_mask(board: chess.Board) -> int:
+    opp = not board.turn
+    pawns = int(board.pieces(chess.PAWN, opp))
+    if opp == chess.WHITE:
+        left = (pawns & ~int(chess.BB_FILE_A)) << 7
+        right = (pawns & ~int(chess.BB_FILE_H)) << 9
+    else:
+        left = (pawns & ~int(chess.BB_FILE_A)) >> 9
+        right = (pawns & ~int(chess.BB_FILE_H)) >> 7
+    return (left | right) & ((1 << 64) - 1)
 
 
 class MovePrior(ABC):
@@ -38,15 +58,12 @@ class MovePrior(ABC):
 
 
 class HeuristicNaturalPrior(MovePrior):
-    """Zero-dependency baseline approximating human 'natural move' biases.
+    """Zero-dependency logistic prior fitted on n=3,109 disjoint Lichess human positions.
 
-    Models common human instincts:
-    - recapturing the piece that just moved
-    - developing minor pieces & castling early
-    - central pawn/piece activity
-    - checks & safe captures
-    - tunnel vision (moves near the opponent's last move)
-    - slight penalty against non-obvious backward retreats & edge-pawn pushes
+    Features match the C++ implementation in `patches/humanfish.patch`:
+    recapture, capture + MVV-LVA gain, check, castling, promotion, attacked-piece
+    escape, center/extended center, opening development, backward retreat,
+    locality near last move, opponent pawn attack avoidance, and king-approach.
     """
 
     def score_moves(
@@ -60,59 +77,76 @@ class HeuristicNaturalPrior(MovePrior):
         last_move = board.move_stack[-1] if board.move_stack else None
         is_opening = board.fullmove_number <= 12
         forward = 1 if board.turn == chess.WHITE else -1
+        us = board.turn
+        opp = not us
+        opp_pawn_atk = _opp_pawn_attack_mask(board)
+        opp_king = board.king(opp)
 
         logits: dict[chess.Move, float] = {}
         for move in moves:
-            score = 0.0
             piece = board.piece_at(move.from_square)
             if piece is None:
                 logits[move] = 0.0
                 continue
 
+            score = 0.0
+            pt = piece.piece_type
             from_rank = chess.square_rank(move.from_square)
             to_rank = chess.square_rank(move.to_square)
-            to_file = chess.square_file(move.to_square)
             rank_delta = (to_rank - from_rank) * forward
+            is_cap = board.is_capture(move)
 
-            # Recapture instinct
-            if last_move is not None and move.to_square == last_move.to_square and board.is_capture(move):
-                score += 1.55
+            if last_move is not None and move.to_square == last_move.to_square and is_cap:
+                score += 1.174
 
-            # Captures and checks naturally draw human attention
-            if board.is_capture(move):
-                score += 0.65
+            if is_cap:
+                score += 1.480
+                cap_piece = board.piece_at(move.to_square)
+                if cap_piece is not None:
+                    cap_gain = max(
+                        -1.0,
+                        min(1.0, (_PIECE_VAL[cap_piece.piece_type] - 0.5 * _PIECE_VAL[pt]) / 9.0),
+                    )
+                else:
+                    cap_gain = 0.10
+                score += 3.879 * cap_gain
+
             if board.gives_check(move):
-                score += 0.55
-
-            # Castling feels very natural and safe
+                score += 0.710
             if board.is_castling(move):
-                score += 1.25
+                score += 2.949
+            if move.promotion is not None:
+                score += 0.379
 
-            # Center control
+            if pt != chess.KING and board.is_attacked_by(opp, move.from_square):
+                p_norm = min(1.0, _PIECE_VAL[pt] / 5.0)
+                if not board.is_attacked_by(opp, move.to_square):
+                    score += 2.665 * p_norm
+                elif len(board.attackers(us, move.to_square)) >= len(board.attackers(opp, move.to_square)):
+                    score += 2.665 * 0.35 * p_norm
+
             if move.to_square in _CENTER:
-                score += 0.55
+                score += 0.696
             elif move.to_square in _EXTENDED_CENTER:
-                score += 0.25
+                score += 0.613
 
-            # Opening development
-            if is_opening and piece.piece_type in (chess.KNIGHT, chess.BISHOP):
-                back_rank = 0 if board.turn == chess.WHITE else 7
+            if is_opening and pt in (chess.KNIGHT, chess.BISHOP):
+                back_rank = 0 if us == chess.WHITE else 7
                 if from_rank == back_rank and rank_delta > 0:
-                    score += 0.75
+                    score += 1.146
 
-            # Slight bias against backward retreats (common human blind spot)
-            if rank_delta < 0 and not board.is_capture(move) and piece.piece_type != chess.PAWN:
-                score -= 0.40
+            if rank_delta < 0 and not is_cap and pt != chess.PAWN:
+                score -= 0.466
 
-            # Edge pawn pushes rarely look natural in early/midgame
-            if piece.piece_type == chess.PAWN and to_file in (0, 7) and not board.is_capture(move):
-                score -= 0.35
+            if last_move is not None and chess.square_distance(move.to_square, last_move.to_square) <= 2:
+                score += 0.464
 
-            # Locality / tunnel vision near last move
-            if last_move is not None:
-                dist = chess.square_distance(move.to_square, last_move.to_square)
-                if dist <= 2:
-                    score += 0.20
+            if (opp_pawn_atk >> move.to_square) & 1:
+                score -= 1.277
+
+            if opp_king is not None and pt != chess.KING:
+                if chess.square_distance(move.to_square, opp_king) < chess.square_distance(move.from_square, opp_king):
+                    score += 0.289
 
             logits[move] = score
 

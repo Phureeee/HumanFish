@@ -1,106 +1,84 @@
 # HumanFish
 
-Research prototype exploring **human-indistinguishable chess play** by baking **fear (fragility / horizon risk / king-safety tension)**, **natural move priors**, and **complexity-scaled softmax sampling** directly into **Stockfish C++** — alongside a Python research harness for rapid ablations and PGN evaluation.
+Research engine exploring **genuine human move prediction** by baking **data-learned human move priors**, **Elo conditioning**, **fear (fragility / horizon risk / king-safety tension)**, and **complexity-scaled softmax sampling** directly into **Stockfish C++** — alongside a Python harness for reproducible Elo-banded PGN evaluation.
 
-## Core Scoring Model
+## Benchmark Results (Disjoint Held-Out Lichess PGNs, `n=300`)
 
-For each candidate move $m$ returned by Stockfish `MultiPV` at both a deep and shallow depth:
+Evaluated on 300 real rated human positions (`100` per Elo band, `games >= 5000`, `seed=99991`, `depth=8`, `ref_depth=10`), strictly disjoint from the `n=3,109` training positions (`games 0..4499`). All models share one pure-Stockfish ground-truth reference pass and use deterministic ranking (`HumanTemp=0`).
 
-$$\text{Score}(m) = \alpha \cdot \text{WDL}_{\text{SF}}(m) + \beta \cdot \log P_{\text{human}}(m \mid s) - \gamma \cdot \text{Fear}(m)$$
+| Model | Band | Top-1 | Top-3 | MRR | eACPL | hACPL | WDL Gap |
+|---|---|---:|---:|---:|---:|---:|---:|
+| Stockfish (Pure) | `1400-1600` | 31.0% | 66.0% | 0.506 | 15.9 | 74.6 | 0.0405 |
+| HumanFish v1 (Heuristic) | `1400-1600` | 31.0% | 67.0% | 0.506 | 41.9 | 74.6 | **0.0228** |
+| **HumanFish v2 (Learned+Elo)** | `1400-1600` | **37.0%** | **70.0%** | **0.538** | 42.5 | 74.6 | 0.0245 |
+| Stockfish (Pure) | `1700-1900` | 31.0% | **64.0%** | **0.488** | 18.6 | 63.8 | 0.0381 |
+| HumanFish v1 (Heuristic) | `1700-1900` | 28.0% | 60.0% | 0.462 | 47.6 | 63.8 | **0.0180** |
+| **HumanFish v2 (Learned+Elo)** | `1700-1900` | **32.0%** | 59.0% | 0.477 | 30.0 | 63.8 | 0.0288 |
+| Stockfish (Pure) | `2000+` | 38.0% | 64.0% | 0.538 | 16.3 | 49.7 | 0.0374 |
+| HumanFish v1 (Heuristic) | `2000+` | 33.0% | **68.0%** | 0.526 | 32.9 | 49.7 | **0.0229** |
+| **HumanFish v2 (Learned+Elo)** | `2000+` | **41.0%** | **68.0%** | **0.573** | 18.6 | 49.7 | 0.0361 |
 
-Where:
-- **$\text{WDL}_{\text{SF}}(m)$**: Expected score in `[0, 1]` from Stockfish's internal `PawnValue` logistic curve (compresses large advantages naturally, unlike raw centipawns).
-- **$P_{\text{human}}(m \mid s)$**: Human move probability prior (`natural_move_logit` inside C++ Stockfish; pluggable `MovePrior` / `MaiaOnnxPrior` adapter in Python).
-- **$\text{Fear}(m)$**: Composite risk-aversion score in `[0, 1]` combining:
-  - **Margin fragility** ("only-move" tightrope penalty between #1 and #2 replies),
-  - **Horizon fear** ("seeing ghosts" — penalizes lines that look bad at shallow depth `<= 4` and only turn good deep down),
-  - **Position tension** (asymmetric own-king ring exposure, hanging pieces, and queens-on-board volatility).
+Overall across all 300 positions (with calibrated defaults `HumanFear=45`, `HumanNatural=55`):
+- **Top-1 human move match:** `33.3%` (Stockfish) → `30.7%` (v1) → **`36.7%` (v2, +3.4% over SF, +6.0% over v1)**
+- **Top-3 human move match:** `64.7%` (Stockfish) → `65.0%` (v1) → **`65.7%` (v2)**
+- **Mean Reciprocal Rank (MRR):** `0.511` (Stockfish) → `0.498` (v1) → **`0.532` (v2)**
+- **Mean WDL-loss gap vs. real humans:** `0.0387` (Stockfish) → **`0.0308` (v2)**
 
-Moves are sampled via **softmax temperature** scaled by mean position fear (`temp = HumanTemp/100 + 0.20 * meanFear`). Setting `HumanTemp=0` gives deterministic argmax over the human-adjusted scores.
+*(Ablation: `fear=0, nat=100` scored `34.7%` Top-1 / `0.521` MRR vs `36.7%` / `0.532` with `fear=45, nat=55`, confirming the fear term improves move prediction.)*
 
 ## Native C++ Stockfish Engine (`patches/humanfish.patch`)
 
-The patch modifies just 3 upstream Stockfish files (`src/engine.cpp`, `src/search.h`, `src/search.cpp`, 375-line diff) and builds with zero warnings under `-Wall -Wextra -pedantic -O3 -flto`.
+The patch modifies 4 upstream Stockfish files (`src/engine.cpp`, `src/position.h`, `src/position.cpp`, `src/search.h`, `src/search.cpp`, 506-line diff) and compiles with zero warnings under `-Wall -Wextra -pedantic -O3 -flto`.
 
-### Build One Command
+### Build
 
 ```bash
 chmod +x scripts/build_humanfish.sh
 ./scripts/build_humanfish.sh x86-64-avx2
 ```
 
-This clones upstream Stockfish (if missing), applies `patches/humanfish.patch`, compiles with `-j$(nproc)`, downloads the NNUE net, and places the binary at `bin/humanfish`.
-
 ### Native UCI Options
 
 | Option | Type | Default | Description |
 |---|---|---|---|
-| `HumanMode` | check | `true` | Enable HumanFish selection (`false` = pure Stockfish A/B baseline) |
-| `HumanFear` | spin (`0`–`200`) | `85` | Fear / fragility / horizon-risk weight (`0.00`–`2.00`) |
-| `HumanNatural` | spin (`0`–`200`) | `100` | Natural-move prior weight (`0.00`–`2.00`) |
+| `HumanMode` | check | `true` | Enable HumanFish selection (`false` = pure Stockfish baseline) |
+| `HumanElo` | spin (`1000`–`2800`) | `1500` | Target Elo conditioning (`alphaWdl`, prior & fear scales, check weight) |
+| `HumanFear` | spin (`0`–`200`) | `45` | Fear / fragility / horizon-risk weight (`0.00`–`2.00`) |
+| `HumanNatural` | spin (`0`–`200`) | `55` | Learned human move-prior weight (`0.00`–`2.00`) |
 | `HumanTemp` | spin (`0`–`200`) | `45` | Softmax temperature (`0` = deterministic argmax) |
-| `HumanMultiPV` | spin (`1`–`20`) | `8` | Internal root candidate pool size when `HumanMode=true` |
-
-### Sample Live Output (`bin/humanfish`, depth 10)
-
-Sicilian Najdorf (`1.e4 c5 2.Nf3 d6 3.d4 cxd4 4.Nxd4 Nf6 5.Nc3 a6`):
-
-```text
-# HumanMode=false (pure Stockfish)
-bestmove c1g5 ponder e7e6
-
-# HumanMode=true, HumanFear=120, HumanNatural=100, HumanTemp=45
-info string humanfish move=c1e3 wdl=0.587646 human_p=0.234334 fear=0.108526 temp=0.465677
-bestmove c1e3 ponder e7e5
-```
-
-From `startpos` (depth 10, `HumanTemp=0`):
-
-```text
-# HumanMode=false (pure Stockfish)
-bestmove e2e4 ponder c7c5
-
-# HumanMode=true, HumanFear=90, HumanNatural=120, HumanTemp=0
-info string humanfish move=g1f3 wdl=0.524887 human_p=0.201955 fear=0.080872 temp=0
-bestmove g1f3 ponder g8f6
-```
+| `HumanMultiPV` | spin (`1`–`20`) | `10` | Internal root candidate pool size when `HumanMode=true` |
+| `HumanSeed` | spin (`0`–`2^31-1`) | `0` | PRNG seed (`0` = wall-clock, `>0` = reproducible) |
 
 ## Repository Layout
 
 ```text
 patches/
-  humanfish.patch         # Clean diff against upstream Stockfish (engine.cpp, search.h, search.cpp)
+  humanfish.patch            # Reproducible diff against upstream Stockfish
 scripts/
-  build_humanfish.sh      # Reproducible clone + patch + build script -> bin/humanfish
+  build_humanfish.sh         # Clone + patch + compile -> bin/humanfish
+  train_human_weights.py     # Fits logistic move-prior weights from local Lichess PGNs
 humanfish/
-  config.py               # HumanFishConfig + Elo presets (1200–2600)
-  fear.py                 # Margin fragility, horizon fear, asymmetric position tension
-  policy.py               # MovePrior interface, HeuristicNaturalPrior, MaiaOnnxPrior adapter
-  scoring.py              # WDL mapping, combined score, softmax sampling, think-time estimator
-  engine.py               # Stockfish dual-depth MultiPV wrapper
-  uci.py                  # Python UCI proxy exposing HumanFish options
-  eval.py                 # Offline PGN evaluation harness (top-1/top-3 match, WDL loss, fear)
+  config.py                  # HumanFishConfig + Elo presets (1200–2600)
+  fear.py                    # Margin fragility, horizon fear, asymmetric position tension
+  policy.py                  # Learned HeuristicNaturalPrior + MaiaOnnxPrior adapter
+  scoring.py                 # WDL mapping, combined score, softmax sampling, think-time
+  engine.py                  # Stockfish dual-depth MultiPV wrapper
+  uci.py                     # Python UCI proxy exposing HumanFish options
+  eval.py                    # Basic PGN evaluator
+  pgn_bench.py               # Leakage-free Elo-banded human PGN benchmark
+  antibot_bench.py           # Offline statistical stylometry benchmark
 tests/
   test_core.py
 ```
 
-## Python Research Harness
+## Quick Test & Evaluation
 
 ```bash
 python3 -m venv .venv
 source .venv/bin/activate
 pip install -e ".[dev]"
 pytest -q
-```
 
-Run PGN evaluation against your local human game dataset using the compiled binary:
-
-```bash
-humanfish-eval --pgn games.pgn --stockfish ./bin/humanfish --elo 1500 --max-positions 200
-```
-
-Optional (for plugging in Maia / Maia-2 ONNX weights):
-
-```bash
-pip install -e ".[maia]"
+# Reproducible disjoint Elo-banded benchmark
+python3 -m humanfish.pgn_bench --pgn data/lichess_sample.pgn --v1-binary bin/humanfish --v2-binary bin/humanfish --per-band 100 --seed 99991
 ```

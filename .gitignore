@@ -12,9 +12,10 @@ dist/
 build/
 .pytest_cache/
 
-# Upstream Stockfish clone & compiled native binaries
+# Upstream Stockfish clone, compiled native binaries, & local datasets
 stockfish/
 bin/
+data/
 
 # Model weights & datasets
 *.onnx

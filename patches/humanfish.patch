@@ -1,0 +1,375 @@
+diff --git a/src/engine.cpp b/src/engine.cpp
+index e116029..b5af9b4 100644
+--- a/src/engine.cpp
++++ b/src/engine.cpp
+@@ -120,6 +120,13 @@ Engine::Engine(std::optional<std::filesystem::path> path) :
+ 
+     options.add("UCI_ShowWDL", Option(false));
+ 
++    // HumanFish research options (fear, naturalness, softmax sampling)
++    options.add("HumanMode", Option(true));
++    options.add("HumanFear", Option(85, 0, 200));
++    options.add("HumanNatural", Option(100, 0, 200));
++    options.add("HumanTemp", Option(45, 0, 200));
++    options.add("HumanMultiPV", Option(8, 1, 20));
++
+     options.add(  //
+       "SyzygyPath", Option("", [](const Option& o) {
+           Tablebases::init(o);
+diff --git a/src/search.cpp b/src/search.cpp
+index 8580aa3..021adf5 100644
+--- a/src/search.cpp
++++ b/src/search.cpp
+@@ -32,6 +32,7 @@
+ #include <ratio>
+ #include <string>
+ #include <utility>
++#include <vector>
+ 
+ #include "bitboard.h"
+ #include "evaluate.h"
+@@ -207,6 +208,260 @@ bool is_shuffling(Move move, Stack* const ss, const Position& pos) {
+         && (ss - 2)->currentMove.from_sq() == (ss - 4)->currentMove.to_sq();
+ }
+ 
++namespace HumanFish {
++
++inline double wdl_expectation(Value v) {
++    if (v == -VALUE_INFINITE)
++        return 0.0;
++    if (is_win(v))
++        return 0.995;
++    if (is_loss(v))
++        return 0.005;
++    // Scale relative to Stockfish's internal PawnValue (approx. 400 cp logistic curve)
++    const double scaled = std::clamp(double(v) / (double(PawnValue) * 4.0), -10.0, 10.0);
++    return 1.0 / (1.0 + std::pow(10.0, -scaled));
++}
++
++inline double piece_risk_value(PieceType pt) {
++    switch (pt)
++    {
++    case PAWN :
++        return 1.0;
++    case KNIGHT :
++        return 3.0;
++    case BISHOP :
++        return 3.1;
++    case ROOK :
++        return 5.0;
++    case QUEEN :
++        return 9.0;
++    default :
++        return 0.0;
++    }
++}
++
++inline double natural_move_logit(const Position& pos, Move m) {
++    const Color  us      = pos.side_to_move();
++    const Square from    = m.from_sq();
++    const Square to      = m.to_sq();
++    const Piece  pc      = pos.piece_on(from);
++    if (pc == NO_PIECE)
++        return 0.0;
++
++    const PieceType pt       = type_of(pc);
++    const int       forward  = (us == WHITE) ? 1 : -1;
++    const int       rankDiff = (int(rank_of(to)) - int(rank_of(from))) * forward;
++    const File      toFile   = file_of(to);
++    const bool      isCap    = pos.capture(m);
++    const bool      isCastle = m.type_of() == CASTLING;
++
++    double s = 0.0;
++
++    if (isCastle)
++        s += 1.25;
++    if (isCap)
++        s += 0.65;
++    if (pos.gives_check(m))
++        s += 0.55;
++
++    // Central squares
++    const Bitboard center = (square_bb(SQ_E4) | square_bb(SQ_D4) | square_bb(SQ_E5) | square_bb(SQ_D5));
++    const Bitboard extCenter = (FileCBB | FileDBB | FileEBB | FileFBB)
++                             & (Rank3BB | Rank4BB | Rank5BB | Rank6BB);
++    if (center & to)
++        s += 0.55;
++    else if (extCenter & to)
++        s += 0.25;
++
++    // Opening minor-piece development
++    if (pos.game_ply() < 24 && (pt == KNIGHT || pt == BISHOP))
++    {
++        const Rank backRank = (us == WHITE) ? RANK_1 : RANK_8;
++        if (rank_of(from) == backRank && rankDiff > 0)
++            s += 0.75;
++    }
++
++    // Slight bias against non-obvious backward retreats
++    if (rankDiff < 0 && !isCap && pt != PAWN)
++        s -= 0.40;
++
++    // Slight bias against early non-capture edge-pawn pushes
++    if (pt == PAWN && (toFile == FILE_A || toFile == FILE_H) && !isCap)
++        s -= 0.35;
++
++    return s;
++}
++
++inline double position_tension(const Position& pos, Color perspective) {
++    const Color    opp      = ~perspective;
++    const Bitboard occ      = pos.pieces();
++    const Square   ownKing  = pos.square<KING>(perspective);
++    const Bitboard kingRing = Attacks::attacks_bb(KING, ownKing, occ);
++
++    int      attackedRing = 0;
++    Bitboard ring         = kingRing;
++    while (ring)
++    {
++        Square sq = pop_lsb(ring);
++        if (pos.attackers_to(sq, occ) & pos.pieces(opp))
++            ++attackedRing;
++    }
++    double kingPressure = std::min(1.0, double(attackedRing) / 5.0);
++    if (pos.checkers() && pos.side_to_move() == perspective)
++        kingPressure = std::min(1.0, kingPressure + 0.35);
++
++    double   hangingValue = 0.0;
++    Bitboard ownPieces    = pos.pieces(perspective) & ~square_bb(ownKing);
++    while (ownPieces)
++    {
++        Square   sq   = pop_lsb(ownPieces);
++        Bitboard att  = pos.attackers_to(sq, occ);
++        int      nOpp = popcount(att & pos.pieces(opp));
++        int      nOwn = popcount(att & pos.pieces(perspective));
++        double   val  = piece_risk_value(type_of(pos.piece_on(sq)));
++        if (nOpp > nOwn)
++            hangingValue += val;
++        else if (nOpp > 0 && nOpp == nOwn)
++            hangingValue += 0.25 * val;
++    }
++    const double hangingNorm = std::min(1.0, hangingValue / 8.0);
++    const double queenBonus =
++      (pos.pieces(perspective, QUEEN) && pos.pieces(opp, QUEEN)) ? 0.15 : 0.0;
++
++    return std::min(1.0, 0.45 * kingPressure + 0.40 * hangingNorm + queenBonus);
++}
++
++inline usize pick_human_move(Position&        pos,
++                             const RootMoves& rootMoves,
++                             usize            multiPV,
++                             int              fearSpin,
++                             int              naturalSpin,
++                             int              tempSpin,
++                             double&          outWdl,
++                             double&          outProb,
++                             double&          outFear,
++                             double&          outTemp) {
++    static PRNG rng(now());
++
++    usize count = 0;
++    for (usize i = 0; i < multiPV && i < rootMoves.size(); ++i)
++        if (rootMoves[i].score != -VALUE_INFINITE && !rootMoves[i].pv.empty())
++            count = i + 1;
++    if (count <= 1)
++    {
++        outWdl  = count ? wdl_expectation(rootMoves[0].score) : 0.5;
++        outProb = 1.0;
++        outFear = 0.0;
++        outTemp = 0.0;
++        return 0;
++    }
++
++    const Color  perspective = pos.side_to_move();
++    const double fearW       = double(fearSpin) / 100.0;
++    const double naturalW    = double(naturalSpin) / 100.0;
++
++    std::vector<double> deepWdls(count);
++    std::vector<double> shallowWdls(count);
++    std::vector<double> logits(count);
++    std::vector<double> tensions(count);
++
++    double bestWdl   = -1.0;
++    double secondWdl = -1.0;
++    double maxLogit  = -1e9;
++
++    for (usize i = 0; i < count; ++i)
++    {
++        const auto& rm = rootMoves[i];
++        deepWdls[i]    = wdl_expectation(rm.score);
++        shallowWdls[i] = (rm.shallowScore != -VALUE_INFINITE) ? wdl_expectation(rm.shallowScore)
++                                                              : deepWdls[i];
++        if (deepWdls[i] > bestWdl)
++        {
++            secondWdl = bestWdl;
++            bestWdl   = deepWdls[i];
++        }
++        else if (deepWdls[i] > secondWdl)
++        {
++            secondWdl = deepWdls[i];
++        }
++
++        const Move m = rm.pv[0];
++        logits[i]    = natural_move_logit(pos, m);
++        maxLogit     = std::max(maxLogit, logits[i]);
++
++        pos.do_move(m);
++        tensions[i] = position_tension(pos, perspective);
++        pos.undo_move(m);
++    }
++
++    double sumExpLogit = 0.0;
++    for (usize i = 0; i < count; ++i)
++        sumExpLogit += std::exp(logits[i] - maxLogit);
++    sumExpLogit = std::max(sumExpLogit, 1e-9);
++
++    const double gap = std::max(0.0, bestWdl - std::max(0.0, secondWdl));
++
++    std::vector<double> probs(count);
++    std::vector<double> fears(count);
++    std::vector<double> totals(count);
++    double              meanFear = 0.0;
++    double              maxTotal = -1e9;
++
++    for (usize i = 0; i < count; ++i)
++    {
++        probs[i] = std::max(1e-6, std::exp(logits[i] - maxLogit) / sumExpLogit);
++
++        const double proximity   = 1.0 - std::min(1.0, std::abs(bestWdl - deepWdls[i]) / 0.25);
++        const double marginFear  = std::min(1.0, (gap / 0.25) * (0.5 + 0.5 * proximity));
++        const double horizonFear = std::min(1.0, std::max(0.0, deepWdls[i] - shallowWdls[i]) / 0.30);
++        fears[i] = std::clamp(0.45 * marginFear + 0.30 * horizonFear + 0.25 * tensions[i], 0.0, 1.0);
++        meanFear += fears[i];
++
++        totals[i] = 3.2 * deepWdls[i] + naturalW * std::log(probs[i]) - fearW * fears[i];
++        maxTotal  = std::max(maxTotal, totals[i]);
++    }
++    meanFear /= double(count);
++
++    usize chosen = 0;
++    if (tempSpin <= 0)
++    {
++        for (usize i = 1; i < count; ++i)
++            if (totals[i] > totals[chosen])
++                chosen = i;
++        outTemp = 0.0;
++    }
++    else
++    {
++        const double temp = (double(tempSpin) / 100.0) + 0.20 * meanFear;
++        outTemp           = temp;
++        std::vector<double> weights(count);
++        double              sumW = 0.0;
++        for (usize i = 0; i < count; ++i)
++        {
++            weights[i] = std::exp((totals[i] - maxTotal) / temp);
++            sumW += weights[i];
++        }
++        const double r = (double(rng.rand<u32>()) / double(UINT32_MAX)) * sumW;
++        double       acc = 0.0;
++        for (usize i = 0; i < count; ++i)
++        {
++            acc += weights[i];
++            if (r <= acc)
++            {
++                chosen = i;
++                break;
++            }
++        }
++    }
++
++    outWdl  = deepWdls[chosen];
++    outProb = probs[chosen];
++    outFear = fears[chosen];
++    return chosen;
++}
++
++}  // namespace HumanFish
++
+ void recover_aborted_multipv(RootMoves& moves, usize pvIdx, usize multiPV) {
+     assert(pvIdx > 0 && pvIdx < multiPV);
+ 
+@@ -214,7 +469,7 @@ void recover_aborted_multipv(RootMoves& moves, usize pvIdx, usize multiPV) {
+     RootMove&       current       = moves[pvIdx];
+     const bool      completedLoss = is_loss(completed.score);
+ 
+-    // In multiPV analysis we do not let aborted searches spoil
++// In multiPV analysis we do not let aborted searches spoil
+     // mated-in/TB loss scores from a completed search in an earlier
+     // PV line. Hence we guard against an aborted pvIdx line overtaking
+     // pvIdx - 1 when pvIdx - 1 is a proven loss. Moreover, we do not
+@@ -379,8 +634,9 @@ void Search::Worker::start_searching() {
+     Worker* bestThread = this;
+     Skill   skill =
+       Skill(options["Skill Level"], options["UCI_LimitStrength"] ? int(options["UCI_Elo"]) : 0);
++    const bool humanMode = bool(options["HumanMode"]);
+ 
+-    if (!limits.depth && !skill.enabled())
++    if (!limits.depth && !skill.enabled() && !humanMode)
+         bestThread = threads.get_best_thread()->worker.get();
+ 
+     main_manager()->iterValue.fill(bestThread->rootMoves[0].score);
+@@ -440,11 +696,14 @@ bool Search::Worker::iterative_deepening() {
+ 
+     usize multiPV = usize(options["MultiPV"]);
+     Skill skill(options["Skill Level"], options["UCI_LimitStrength"] ? int(options["UCI_Elo"]) : 0);
++    const bool humanMode = bool(options["HumanMode"]);
+ 
+     // When playing with strength handicap enable MultiPV search that we will
+     // use behind-the-scenes to retrieve a set of possible moves.
+     if (skill.enabled())
+         multiPV = std::max(multiPV, usize(4));
++    if (humanMode)
++        multiPV = std::max(multiPV, usize(options["HumanMultiPV"]));
+ 
+     multiPV = std::min(multiPV, rootMoves.size());
+ 
+@@ -517,6 +776,12 @@ bool Search::Worker::iterative_deepening() {
+             // Sort the PV lines searched so far in this group
+             std::stable_sort(rootMoves.begin() + pvFirst, rootMoves.begin() + pvIdx + 1);
+ 
++            // Capture shallow-depth scores for HumanFish horizon-fear evaluation
++            if (humanMode && rootDepth <= 4 && !threads.stop)
++                for (usize i = pvFirst; i <= pvIdx && i < rootMoves.size(); ++i)
++                    if (rootMoves[i].score != -VALUE_INFINITE)
++                        rootMoves[i].shallowScore = rootMoves[i].score;
++
+             // With rootInTB, ensure that the best move has the best tbRank unless it has
+             // an exact mate score.
+             if (tbConfig.rootInTB && is_decisive(rootMoves[0].tbScore)
+@@ -694,6 +959,23 @@ bool Search::Worker::iterative_deepening() {
+         }
+     }
+ 
++    // HumanFish: select among MultiPV root candidates using WDL + natural prior - fear
++    if (humanMode && !skill.enabled() && multiPV > 1 && rootMoves.size() > 1)
++    {
++        double hWdl = 0.5, hProb = 1.0, hFear = 0.0, hTemp = 0.0;
++        usize  chosenIdx = HumanFish::pick_human_move(
++          rootPos, rootMoves, multiPV, int(options["HumanFear"]), int(options["HumanNatural"]),
++          int(options["HumanTemp"]), hWdl, hProb, hFear, hTemp);
++        const std::string chosenUci = UCIEngine::move(rootMoves[chosenIdx].pv[0], rootPos.is_chess960());
++        sync_cout << "info string humanfish move=" << chosenUci << " wdl=" << hWdl
++                  << " human_p=" << hProb << " fear=" << hFear << " temp=" << hTemp << sync_endl;
++        if (chosenIdx != 0)
++        {
++            std::swap(rootMoves[0], rootMoves[chosenIdx]);
++            uciPvSent = false;
++        }
++    }
++
+     return uciPvSent;
+ }
+ 
+diff --git a/src/search.h b/src/search.h
+index 00d125f..63236df 100644
+--- a/src/search.h
++++ b/src/search.h
+@@ -131,6 +131,7 @@ struct RootMove {
+ 
+     u64         effort           = 0;
+     Value       score            = -VALUE_INFINITE;
++    Value       shallowScore     = -VALUE_INFINITE;
+     Value       previousScore    = -VALUE_INFINITE;
+     Value       averageScore     = -VALUE_INFINITE;
+     Value       meanSquaredScore = -VALUE_INFINITE * VALUE_INFINITE;

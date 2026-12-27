@@ -1,34 +1,48 @@
 # HumanFish
 
-Research engine exploring **genuine human move prediction** by baking **data-learned human move priors**, **Elo conditioning**, **fear (fragility / horizon risk / king-safety tension)**, and **complexity-scaled softmax sampling** directly into **Stockfish C++** — alongside a Python harness for reproducible Elo-banded PGN evaluation.
+HumanFish predicts the move a human player will choose from Stockfish root candidates. The native v4 engine uses a 95-feature conditional logit model fitted to rated Lichess games. It combines search rank, score gaps, shallow search evidence, exchange safety, threats, development, and rating interactions. The default prediction is deterministic.
 
-## Benchmark Results (Disjoint Held-Out Lichess PGNs, `n=300`)
+## v4 on 3,000 new March 2013 Lichess games
 
-Evaluated on 300 real rated human positions (`100` per Elo band, `games >= 5000`, `seed=99991`, `depth=8`, `ref_depth=10`), strictly disjoint from the `n=3,109` training positions (`games 0..4499`). All models share one pure-Stockfish ground-truth reference pass and use deterministic ranking (`HumanTemp=0`).
+The engine scores up to 16 candidates with a deterministic, rating-conditioned model. New inputs include forks, loose targets, newly defended pieces, pawn threats, checks, phase and score-gap interactions. A broad fit on 131,029 January decisions from 10,155 games anchors a second fit at depth 8. The February development set selects regularization and calibrates confidence. See [training and evaluation](benchmarks/v4.md) and [paired metrics](benchmarks/v4.json).
 
-| Model | Band | Top-1 | Top-3 | MRR | eACPL | hACPL | WDL Gap |
-|---|---|---:|---:|---:|---:|---:|---:|
-| Stockfish (Pure) | `1400-1600` | 31.0% | 66.0% | 0.506 | 15.9 | 74.6 | 0.0405 |
-| HumanFish v1 (Heuristic) | `1400-1600` | 31.0% | 67.0% | 0.506 | 41.9 | 74.6 | **0.0228** |
-| **HumanFish v2 (Learned+Elo)** | `1400-1600` | **37.0%** | **70.0%** | **0.538** | 42.5 | 74.6 | 0.0245 |
-| Stockfish (Pure) | `1700-1900` | 31.0% | **64.0%** | **0.488** | 18.6 | 63.8 | 0.0381 |
-| HumanFish v1 (Heuristic) | `1700-1900` | 28.0% | 60.0% | 0.462 | 47.6 | 63.8 | **0.0180** |
-| **HumanFish v2 (Learned+Elo)** | `1700-1900` | **32.0%** | 59.0% | 0.477 | 30.0 | 63.8 | 0.0288 |
-| Stockfish (Pure) | `2000+` | 38.0% | 64.0% | 0.538 | 16.3 | 49.7 | 0.0374 |
-| HumanFish v1 (Heuristic) | `2000+` | 33.0% | **68.0%** | 0.526 | 32.9 | 49.7 | **0.0229** |
-| **HumanFish v2 (Learned+Elo)** | `2000+` | **41.0%** | **68.0%** | **0.573** | 18.6 | 49.7 | 0.0361 |
+| Target ±100 | Stockfish Top-1 | v3 Top-1 | v4 Top-1 | v3 Top-3 | v4 Top-3 |
+|---|---:|---:|---:|---:|---:|
+| 1500 | 35.60% | 40.20% | 39.70% | 64.10% | 65.40% |
+| 1800 | 39.50% | 42.00% | 43.00% | 68.10% | 70.20% |
+| 2150 | 41.70% | 46.00% | 47.10% | 72.50% | 75.10% |
+| Overall | 38.93% | 42.73% | 43.27% | 68.23% | 70.23% |
 
-Overall across all 300 positions (with calibrated defaults `HumanFear=45`, `HumanNatural=55`):
-- **Top-1 human move match:** `33.3%` (Stockfish) → `30.7%` (v1) → **`36.7%` (v2, +3.4% over SF, +6.0% over v1)**
-- **Top-3 human move match:** `64.7%` (Stockfish) → `65.0%` (v1) → **`65.7%` (v2)**
-- **Mean Reciprocal Rank (MRR):** `0.511` (Stockfish) → `0.498` (v1) → **`0.532` (v2)**
-- **Mean WDL-loss gap vs. real humans:** `0.0387` (Stockfish) → **`0.0308` (v2)**
+Each target includes one position from each of 1,000 games. At depth 8, v4 matched 16 more moves than v3. The paired 95% interval for Top-1 change spans −0.73 to +1.79 percentage points. Top-3 improved by 2.00 points (+0.83 to +3.17). MRR rose from 0.5779 to 0.5929. Candidate coverage rose from 87.93% to 93.93%. Searching 16 candidates instead of 10 increases computation. At 1500, v4 missed five more first choices than v3.
 
-*(Ablation: `fear=0, nat=100` scored `34.7%` Top-1 / `0.521` MRR vs `36.7%` / `0.532` with `fear=45, nat=55`, confirming the fear term improves move prediction.)*
+### How often do two humans agree?
 
-## Native C++ Stockfish Engine (`patches/humanfish.patch`)
+In [repeated February positions](benchmarks/agreement.json), two different players in the same rating band chose the same move 35.10% of the time at 1500, 41.91% at 1800 and 47.38% at 2150. Most repeated boards occurred before ply 16. These opening-heavy figures are unsuitable as a reference for the entire March test. The paired metrics include a separate comparison of human and engine choices on the same 350 repeated boards per band.
 
-The patch modifies 4 upstream Stockfish files (`src/engine.cpp`, `src/position.h`, `src/position.cpp`, `src/search.h`, `src/search.cpp`, 506-line diff) and compiles with zero warnings under `-Wall -Wextra -pedantic -O3 -flto`.
+## Historical v3 results on February 2013 games
+
+One decision per game from 1,800 rated February 2013 Lichess games, with 600 per target ±100 rating points. All engines received the same move histories at depth 8. The v2 baseline is the prior native build with its documented defaults and temperature zero.
+
+| Target | Stockfish single PV | HumanFish v2 | HumanFish v3 | Change vs v2 |
+|---|---:|---:|---:|---:|
+| 1500 | 30.83% | 30.67% | 33.67% | +3.00 pp |
+| 1800 | 38.83% | 39.50% | 44.17% | +4.67 pp |
+| 2150 | 44.33% | 40.67% | 44.17% | +3.50 pp |
+| **Overall** | **38.00%** | **36.94%** | **40.67%** | **+3.72 pp** |
+
+On a separate 600-game development split, v2 matched 241 moves. Adding a logarithmic score-gap penalty and a search-rank bonus raised this to 245. Replacing that blend with the fitted model raised it to 261. Both final test splits improved over v2, by 43 moves with seed 99991 and 24 with seed 27183. The overall paired 95% interval for the gain over v2 is +2.01 to +5.43 percentage points.
+
+| Ranking on the same ten-candidate search | Top-1 | Top-3 | MRR |
+|---|---:|---:|---:|
+| Stockfish MultiPV order | 36.67% | 62.28% | 0.5256 |
+| HumanFish v2 | 36.94% | 64.61% | 0.5339 |
+| HumanFish v3 | 40.67% | 69.17% | 0.5663 |
+
+Quiet moves accounted for 55 of the 67 additional matches over v2. Recaptures dropped from 196 to 194 correct out of 240. The human move was absent from the candidate pool in 220 games. Setting the correct target instead of fixing all predictions at 1800 added nine hits (+0.50 pp, paired 95% interval −0.18 to +1.18). The independent contribution of rating conditioning remains uncertain. These results measure move prediction on historical games, not playing strength.
+
+See [reproduction instructions](benchmarks/README.md) and [paired results by seed, target and move category](benchmarks/heldout.json).
+
+## Native C++ Stockfish engine
 
 ### Build
 
@@ -39,14 +53,17 @@ chmod +x scripts/build_humanfish.sh
 
 ### Native UCI Options
 
+These settings apply to the compiled engine. The separate Python proxy retains the earlier heuristic policy.
+
 | Option | Type | Default | Description |
 |---|---|---|---|
 | `HumanMode` | check | `true` | Enable HumanFish selection (`false` = pure Stockfish baseline) |
-| `HumanElo` | spin (`1000`–`2800`) | `1500` | Target Elo conditioning (`alphaWdl`, prior & fear scales, check weight) |
-| `HumanFear` | spin (`0`–`200`) | `45` | Fear / fragility / horizon-risk weight (`0.00`–`2.00`) |
-| `HumanNatural` | spin (`0`–`200`) | `55` | Learned human move-prior weight (`0.00`–`2.00`) |
-| `HumanTemp` | spin (`0`–`200`) | `45` | Softmax temperature (`0` = deterministic argmax) |
-| `HumanMultiPV` | spin (`1`–`20`) | `10` | Internal root candidate pool size when `HumanMode=true` |
+| `HumanElo` | spin (`1000`–`2800`) | `1500` | Rating interactions with evaluation gaps, rank and move features |
+| `HumanFear` | spin (`0`–`200`) | `45` | Fear coefficient multiplier relative to 45 |
+| `HumanNatural` | spin (`0`–`200`) | `55` | Move-feature multiplier relative to 55 |
+| `HumanTemp` | spin (`0`–`200`) | `0` | Softmax temperature (`0` = deterministic argmax) |
+| `HumanMultiPV` | spin (`1`–`20`) | `16` | Internal root candidate pool size when `HumanMode=true` |
+| `HumanTrace` | check | `false` | Emit candidate features for training and replay |
 | `HumanSeed` | spin (`0`–`2^31-1`) | `0` | PRNG seed (`0` = wall-clock, `>0` = reproducible) |
 
 ## Repository Layout
@@ -56,6 +73,10 @@ patches/
   humanfish.patch            # Reproducible diff against upstream Stockfish
 scripts/
   build_humanfish.sh         # Clone + patch + compile -> bin/humanfish
+  v4_data.py                 # January training, February agreement, March test splits
+  v4_extract.py              # Native feature collection
+  v4_fit.py                  # Conditional logit training and confidence calibration
+  v4_eval.py                 # Paired native benchmark and rating comparisons
   train_human_weights.py     # Fits logistic move-prior weights from local Lichess PGNs
 humanfish/
   config.py                  # HumanFishConfig + Elo presets (1200–2600)
@@ -65,7 +86,7 @@ humanfish/
   engine.py                  # Stockfish dual-depth MultiPV wrapper
   uci.py                     # Python UCI proxy exposing HumanFish options
   eval.py                    # Basic PGN evaluator
-  pgn_bench.py               # Leakage-free Elo-banded human PGN benchmark
+  pgn_bench.py               # Legacy v2 evaluator, unsuitable for v3 validation
   antibot_bench.py           # Offline statistical stylometry benchmark
 tests/
   test_core.py
@@ -79,6 +100,6 @@ source .venv/bin/activate
 pip install -e ".[dev]"
 pytest -q
 
-# Reproducible disjoint Elo-banded benchmark
-python3 -m humanfish.pgn_bench --pgn data/lichess_sample.pgn --v1-binary bin/humanfish --v2-binary bin/humanfish --per-band 100 --seed 99991
+# Native UCI smoke test
+bin/humanfish uci
 ```

@@ -15,6 +15,7 @@ dependencies = [
 [project.optional-dependencies]
 maia = ["onnxruntime>=1.17", "numpy>=1.24"]
 dev = ["pytest>=8.0"]
+training = ["numpy>=1.24"]
 
 [project.scripts]
 humanfish-uci = "humanfish.uci:main"
@@ -22,3 +23,6 @@ humanfish-eval = "humanfish.eval:main"
 
 [tool.setuptools.packages.find]
 include = ["humanfish*"]
+
+[tool.pytest.ini_options]
+pythonpath = ["."]

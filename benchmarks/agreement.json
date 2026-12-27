@@ -1,0 +1,17 @@
+{
+  "1500": {
+    "positions": 2962,
+    "agreement": 0.3510422797222614,
+    "before_ply16": 2899
+  },
+  "1800": {
+    "positions": 2158,
+    "agreement": 0.41909862189102515,
+    "before_ply16": 2029
+  },
+  "2150": {
+    "positions": 502,
+    "agreement": 0.4737885399239981,
+    "before_ply16": 465
+  }
+}

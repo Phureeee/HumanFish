@@ -1,0 +1,24 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "humanfish"
+version = "0.1.0"
+description = "Research prototype for human-like chess play combining Stockfish MultiPV/WDL, human policy priors, and fear/fragility penalties."
+readme = "README.md"
+requires-python = ">=3.10"
+dependencies = [
+    "python-chess>=1.999",
+]
+
+[project.optional-dependencies]
+maia = ["onnxruntime>=1.17", "numpy>=1.24"]
+dev = ["pytest>=8.0"]
+
+[project.scripts]
+humanfish-uci = "humanfish.uci:main"
+humanfish-eval = "humanfish.eval:main"
+
+[tool.setuptools.packages.find]
+include = ["humanfish*"]

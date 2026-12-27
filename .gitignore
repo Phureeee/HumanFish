@@ -1,0 +1,25 @@
+# Private local research authorization artifacts (explicitly excluded)
+ResearchNotice.md
+ResearchNotice.md.asc
+
+# Python
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+*.egg-info/
+dist/
+build/
+.pytest_cache/
+
+# Model weights & datasets
+*.onnx
+*.bin
+*.pgn
+*.zst
+*.epd
+
+# OS / IDE
+.DS_Store
+.vscode/
+.idea/

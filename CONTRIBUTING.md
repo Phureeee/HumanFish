@@ -1,6 +1,6 @@
 # Contributing to HumanFish
 
-Use [issues](https://github.com/MaoMaoCats/HumanFish/issues) for research questions, independent replications and bug reports. Include enough information to reproduce the observation. For a move disagreement, the game ID and ply usually suffice.
+Use [issues](https://github.com/Phureeee/HumanFish/issues) for research questions, independent replications and bug reports. Include enough information to reproduce the observation. For a move disagreement, the game ID and ply usually suffice.
 
 ## Comparing models
 

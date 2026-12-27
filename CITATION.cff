@@ -5,7 +5,7 @@ type: software
 authors:
   - name: "MaoMaoCats"
     website: "https://github.com/MaoMaoCats"
-repository-code: "https://github.com/MaoMaoCats/HumanFish"
+repository-code: "https://github.com/Phureeee/HumanFish"
 keywords:
   - chess
   - human move prediction

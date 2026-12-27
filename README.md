@@ -42,7 +42,7 @@ Setting the target rating gave no clear advantage in this experiment. At 1500, v
 From a fresh checkout, Python 3.10+ can recompute the metrics directly from the published move lists using only the standard library.
 
 ```bash
-git clone https://github.com/MaoMaoCats/HumanFish.git
+git clone https://github.com/Phureeee/HumanFish.git
 cd HumanFish
 python3 scripts/audit_results.py
 ```
